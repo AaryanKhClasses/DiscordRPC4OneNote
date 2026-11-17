@@ -13,21 +13,19 @@ public sealed class DiscordPresenceClient : IDisposable
 
     public DiscordPresenceClient() => _client = new DiscordRpcClient(ApplicationId);
 
+    public void StartSession()
+    {
+        _sessionStartTime = DateTime.UtcNow;
+        Console.WriteLine("New OneNote session started.");
+    }
+
     public bool Connect()
     {
         if (_client.IsInitialized) return true;
 
         try
         {
-            bool connected = _client.Initialize();
-
-            if (connected)
-            {
-                _sessionStartTime = DateTime.UtcNow;
-                Console.WriteLine("Connected to Discord.");
-            }
-
-            return connected;
+            return _client.Initialize();
         }
         catch (Exception ex)
         {

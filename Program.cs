@@ -3,79 +3,96 @@ using System.Runtime.InteropServices;
 
 internal static class Program
 {
+    private const string MutexName = @"Local\DiscordRPC4OneNote_SingleInstance";
+
     [STAThread]
     private static void Main()
     {
+        using var mutex = new Mutex(
+            initiallyOwned: true,
+            name: MutexName,
+            createdNew: out bool isFirstInstance
+        );
+
+        if (!isFirstInstance) return;
+        RunApplication();
+    }
+
+    private static void RunApplication()
+    {
+        string logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DiscordRPC4OneNote");
+        Directory.CreateDirectory(logDirectory);
+
+        string logPath = Path.Combine(logDirectory, "monitor.log");
+
+        using var logWriter = new StreamWriter(logPath, append: true)
+        {
+            AutoFlush = true
+        };
+
+        Console.SetOut(logWriter);
+        Console.SetError(logWriter);
+
+        Log("DiscordRPC4OneNote started.");
+
         using var oneNote = new OneNoteClient();
         using var discord = new DiscordPresenceClient();
-        using var cancellation = new CancellationTokenSource();
-
-        void cancelHandler(object? _, ConsoleCancelEventArgs e)
-        {
-            e.Cancel = true;
-            cancellation.Cancel();
-        }
-
-        Console.CancelKeyPress += cancelHandler;
 
         bool oneNoteConnected = false;
-        bool waitingMessageShown = false;
+        bool oneNoteSessionActive = false;
         bool discordWasConnected = false;
 
         string? lastLocation = null;
         string? lastPresenceKey = null;
         bool? lastFocusState = null;
 
-        Console.WriteLine("DiscordRPC4OneNote monitor started.");
-        Console.WriteLine("Press Ctrl+C to exit.");
-        Console.WriteLine();
-
         try
         {
-            while (!cancellation.IsCancellationRequested)
+            while (true)
             {
                 bool windowOpen = OneNoteFocusDetector.IsOneNoteWindowOpen();
-
                 if (!windowOpen)
                 {
-                    if (oneNoteConnected)
+                    if (oneNoteSessionActive || oneNoteConnected)
                     {
-                        Console.WriteLine("OneNote window closed. Disconnecting...");
+                        Log("OneNote closed. Cleaning up session...");
 
                         discord.ClearPresence();
                         oneNote.Disconnect();
 
                         oneNoteConnected = false;
+                        oneNoteSessionActive = false;
+
                         lastLocation = null;
                         lastPresenceKey = null;
                         lastFocusState = null;
 
-                        Console.WriteLine("OneNote disconnected. Waiting for it to reopen.");
-                    }
-                    else if (!waitingMessageShown)
-                    {
-                        Console.WriteLine("Waiting for OneNote...");
-                        waitingMessageShown = true;
+                        Log("OneNote session ended. Waiting for OneNote...");
                     }
 
-                    cancellation.Token.WaitHandle.WaitOne(1000);
+                    Thread.Sleep(1000);
                     continue;
                 }
 
-                waitingMessageShown = false;
-
                 if (!oneNoteConnected)
                 {
-                    Console.WriteLine("OneNote detected. Connecting...");
+                    Log("Connecting to OneNote...");
 
                     oneNoteConnected = oneNote.Connect();
                     if (!oneNoteConnected)
                     {
-                        cancellation.Token.WaitHandle.WaitOne(1000);
+                        Thread.Sleep(1000);
                         continue;
                     }
 
-                    Console.WriteLine("Connected to OneNote.");
+                    Log("Connected to OneNote.");
+
+                    if (!oneNoteSessionActive)
+                    {
+                        discord.StartSession();
+                        oneNoteSessionActive = true;
+                        Log("New OneNote session started.");
+                    }
 
                     lastLocation = null;
                     lastPresenceKey = null;
@@ -83,19 +100,22 @@ internal static class Program
                 }
 
                 bool discordConnected = discord.Connect();
-                if (discordConnected && !discordWasConnected) lastPresenceKey = null;
+                if (discordConnected && !discordWasConnected)
+                {
+                    lastPresenceKey = null;
+                    Log("Discord connected.");
+                }
                 discordWasConnected = discordConnected;
 
                 try
                 {
                     var location = oneNote.GetCurrentLocation();
                     bool focused = OneNoteFocusDetector.IsOneNoteForeground();
-
                     if (location is null)
                     {
                         if (lastLocation != "No current page")
                         {
-                            Console.WriteLine("No current page.");
+                            Log("No current page.");
                             lastLocation = "No current page";
                         }
 
@@ -106,63 +126,57 @@ internal static class Program
                     {
                         var (Notebook, Section, Page) = location.Value;
                         string locationText = $"{Notebook} / {Section} / {Page}";
-
                         if (locationText != lastLocation)
                         {
-                            Console.WriteLine($"Current location: {locationText}");
+                            Log($"Current location: {locationText}");
                             lastLocation = locationText;
                         }
 
                         if (lastFocusState != focused)
                         {
-                            Console.WriteLine(
-                                $"OneNote focus: " +
-                                $"{(focused ? "FOCUSED" : "NOT FOCUSED")}"
-                            );
-
+                            Log($"OneNote focus: {(focused ? "FOCUSED" : "NOT FOCUSED")}");
                             lastFocusState = focused;
                         }
 
                         string presenceKey = $"{locationText}|{focused}";
                         if (presenceKey != lastPresenceKey)
                         {
-                            discord.UpdatePresence(
-                                Notebook,
-                                Section,
-                                Page,
-                                focused
-                            );
-
+                            discord.UpdatePresence(Notebook, Section, Page, focused);
                             lastPresenceKey = presenceKey;
                         }
                     }
                 }
                 catch (COMException ex)
                 {
-                    Console.WriteLine($"OneNote COM error: 0x{ex.HResult:X8}");
-                    Console.WriteLine("Releasing COM connection. Will retry...");
+                    Log($"OneNote COM error: 0x{ex.HResult:X8}");
 
                     discord.ClearPresence();
                     oneNote.Disconnect();
 
                     oneNoteConnected = false;
+
                     lastLocation = null;
                     lastPresenceKey = null;
                     lastFocusState = null;
                 }
 
-                cancellation.Token.WaitHandle.WaitOne(1000);
+                Thread.Sleep(1000);
             }
+        }
+        catch (Exception ex)
+        {
+            Log($"Unexpected error: {ex}");
         }
         finally
         {
+            Log("Releasing resources...");
+
             discord.ClearPresence();
             oneNote.Disconnect();
 
-            Console.CancelKeyPress -= cancelHandler;
-
-            Console.WriteLine();
-            Console.WriteLine("Monitor stopped.");
+            Log("DiscordRPC4OneNote stopped.");
         }
     }
+
+    private static void Log(string message) => Console.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}");
 }
